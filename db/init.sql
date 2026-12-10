@@ -1,13 +1,27 @@
--- 教材用の架空データベース初期化スクリプト（main：脆弱性のある構成）
+-- 教材用の架空データベース初期化スクリプト（solution：列単位の最小権限・回数の台帳・追記専用の監査と検知）
 -- 氏名・住所・電話番号・メールアドレス・会社名はすべて架空の見本データです。
 
--- アプリ接続ロール（教材用の課題：過大な権限のまま接続している）
-CREATE ROLE lab_app WITH LOGIN PASSWORD 'lab_app_demo_pass' SUPERUSER;
+-- アプリ接続ロール（層2：SUPERUSER を外し、必要な権限だけを下で付与する）
+CREATE ROLE lab_app WITH
+    LOGIN
+    PASSWORD 'lab_app_demo_pass'
+    NOSUPERUSER
+    NOCREATEDB
+    NOCREATEROLE
+    NOINHERIT
+    NOREPLICATION
+    NOBYPASSRLS;
+
+REVOKE ALL ON DATABASE member_portal FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+
+GRANT CONNECT ON DATABASE member_portal TO lab_app;
+GRANT USAGE ON SCHEMA public TO lab_app;
 
 CREATE TABLE lab_members (
     member_no INTEGER PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
-    -- 実際のハッシュ値ではないダミー文字列（保存形式を示すものではありません）
+    -- 実際のハッシュ値ではないダミー文字列（保存形式を示すものではありません）。lab_app には SELECT を付与しない
     password_digest TEXT NOT NULL,
     full_name TEXT NOT NULL,
     full_name_kana TEXT NOT NULL,
@@ -22,7 +36,7 @@ CREATE TABLE lab_members (
     plan_name TEXT NOT NULL,
     registered_on DATE NOT NULL,
     last_login_on DATE,
-    -- 運営側だけが使う内部メモ
+    -- 運営側だけが使う内部メモ。lab_app には SELECT を付与しない
     staff_memo TEXT NOT NULL
 );
 
@@ -73,7 +87,7 @@ INSERT INTO lab_api_tokens (token_sha256, member_no)
 SELECT encode(sha256(('tok_demo_member_' || member_no)::bytea), 'hex'), member_no
 FROM lab_members;
 
--- アクセスの監査記録（main ではどこからも書き込まれない）
+-- 層4：アクセスの監査記録（lab_app は決まった5列への INSERT だけができる。個人情報の本文は入らない形に CHECK で絞る）
 CREATE TABLE lab_access_audit (
     log_id BIGSERIAL PRIMARY KEY,
     occurred_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
@@ -84,7 +98,7 @@ CREATE TABLE lab_access_audit (
     client_addr INET
 );
 
--- 検知の記録（main ではどこからも書き込まれない）
+-- 層4：検知の記録（下のトリガーだけが書く。lab_app には一切の権限を付与しない）
 CREATE TABLE lab_abuse_alerts (
     alert_id BIGSERIAL PRIMARY KEY,
     raised_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
@@ -92,3 +106,108 @@ CREATE TABLE lab_abuse_alerts (
     actor_member_no INTEGER,
     observed_count INTEGER NOT NULL CHECK (observed_count >= 1)
 );
+
+-- 層3：回数の台帳（下の関数だけが読み書きする。lab_app には一切の権限を付与しない）
+CREATE TABLE lab_rate_ledger (
+    ledger_id BIGSERIAL PRIMARY KEY,
+    member_no INTEGER NOT NULL REFERENCES lab_members(member_no),
+    accepted_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX lab_rate_ledger_member_idx ON lab_rate_ledger (member_no, accepted_at);
+
+-- 層3：会員ごとに直近10秒の受け付け回数を数える（スライディングウィンドウ）。
+-- 戻り値 0＝受け付けた、1以上＝回数超過（その秒数だけ待てば1回分が空く）。
+-- 上限と窓の長さはアプリから渡さず、この関数の中に固定する。
+CREATE FUNCTION lab_rate_take(p_member_no INTEGER) RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    v_max CONSTANT INTEGER := 10;
+    v_window CONSTANT INTERVAL := INTERVAL '10 seconds';
+    v_now TIMESTAMPTZ;
+    v_count INTEGER;
+    v_oldest TIMESTAMPTZ;
+BEGIN
+    -- 同じ会員の同時リクエストを直列にして、数え漏れを防ぐ
+    PERFORM pg_advisory_xact_lock(7340, p_member_no);
+    v_now := clock_timestamp();
+    DELETE FROM public.lab_rate_ledger WHERE member_no = p_member_no AND accepted_at <= v_now - v_window;
+    SELECT count(*), min(accepted_at) INTO v_count, v_oldest
+    FROM public.lab_rate_ledger WHERE member_no = p_member_no;
+    IF v_count >= v_max THEN
+        RETURN GREATEST(1, CEIL(EXTRACT(EPOCH FROM (v_oldest + v_window - v_now)))::INTEGER);
+    END IF;
+    INSERT INTO public.lab_rate_ledger (member_no, accepted_at) VALUES (p_member_no, v_now);
+    RETURN 0;
+END;
+$$;
+
+-- 層4：監査記録が1行増えるたびに動く検知。
+--  ・actor_throttled：回数超過（throttled）が記録されたら、その会員について10秒に1件まで検知を残す
+--  ・denied_spike   ：拒否（未認証・本人以外）が直近10秒に全体で20件以上になったら、10秒に1件まで検知を残す
+--                     （送信元アドレスごとではなく全体で数えるので、アドレスを替えても数は減らない）
+CREATE FUNCTION lab_audit_detect() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    v_window CONSTANT INTERVAL := INTERVAL '10 seconds';
+    v_denied_threshold CONSTANT INTEGER := 20;
+    v_denied INTEGER;
+BEGIN
+    IF NEW.decision = 'throttled' AND NEW.actor_member_no IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock(7341, NEW.actor_member_no);
+        IF NOT EXISTS (
+            SELECT 1 FROM public.lab_abuse_alerts
+            WHERE alert_kind = 'actor_throttled'
+              AND actor_member_no = NEW.actor_member_no
+              AND raised_at > NEW.occurred_at - v_window
+        ) THEN
+            INSERT INTO public.lab_abuse_alerts (raised_at, alert_kind, actor_member_no, observed_count)
+            VALUES (NEW.occurred_at, 'actor_throttled', NEW.actor_member_no, 1);
+        END IF;
+    ELSIF NEW.decision IN ('denied_unauthenticated', 'denied_forbidden') THEN
+        PERFORM pg_advisory_xact_lock(7341, 0);
+        SELECT count(*) INTO v_denied
+        FROM public.lab_access_audit
+        WHERE decision IN ('denied_unauthenticated', 'denied_forbidden')
+          AND occurred_at > NEW.occurred_at - v_window;
+        IF v_denied >= v_denied_threshold AND NOT EXISTS (
+            SELECT 1 FROM public.lab_abuse_alerts
+            WHERE alert_kind = 'denied_spike'
+              AND raised_at > NEW.occurred_at - v_window
+        ) THEN
+            INSERT INTO public.lab_abuse_alerts (raised_at, alert_kind, actor_member_no, observed_count)
+            VALUES (NEW.occurred_at, 'denied_spike', NULL, v_denied);
+        END IF;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER lab_access_audit_detect
+    AFTER INSERT ON lab_access_audit
+    FOR EACH ROW EXECUTE FUNCTION lab_audit_detect();
+
+-- 権限の整理（既定で PUBLIC に付く関数の EXECUTE も外す）
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
+
+-- 層2：会員表は表示用の15列だけ読める（password_digest と staff_memo は読めない。UPDATE・DELETE もできない）
+GRANT SELECT (
+    member_no, email, full_name, full_name_kana, postal_address, gender, phone, fax,
+    birth_date, company_name, job_title, department, plan_name, registered_on, last_login_on
+) ON lab_members TO lab_app;
+GRANT SELECT (token_sha256, member_no) ON lab_api_tokens TO lab_app;
+
+-- 層3：回数の台帳は関数経由でだけ使える
+GRANT EXECUTE ON FUNCTION lab_rate_take(INTEGER) TO lab_app;
+
+-- 層4：監査記録は追記（INSERT）だけ。採番と時刻は DB が付け、アプリは読むことも直すことも消すこともできない
+GRANT INSERT (actor_member_no, endpoint_kind, target_ref, decision, client_addr) ON lab_access_audit TO lab_app;
+GRANT USAGE ON SEQUENCE lab_access_audit_log_id_seq TO lab_app;
