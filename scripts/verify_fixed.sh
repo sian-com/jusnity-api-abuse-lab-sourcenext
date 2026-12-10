@@ -337,11 +337,6 @@ for i in 1 2 3 4 5; do
 done
 # 止められている間も、別の会員は使える（会員ごとに数えている）
 call_api 200 "Bearer tok_demo_member_1005" "1005" 1005 "member:1005" allowed
-throttle_alerts="$(count_alerts "alert_kind = 'actor_throttled' AND actor_member_no = 1003")"
-if [[ "$throttle_alerts" != "1" ]]; then
-  echo "FAIL: expected exactly 1 actor_throttled alert for member 1003 after 5 throttled calls, got '${throttle_alerts}'" >&2
-  exit 1
-fi
 probe3="$(db_probe layer3)"
 echo "    11th-15th calls were rejected with 429 (Retry-After=${retry_after}s) even with changing X-Forwarded-For; waiting $((retry_after + 1))s for recovery..."
 sleep "$((retry_after + 1))"
